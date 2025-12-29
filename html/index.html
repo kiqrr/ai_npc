@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Voice Recorder</title>
+    <style> body { display: none; } </style>
+</head>
+<body>
+    <script>
+        let mediaRecorder;
+        let audioChunks = [];
+        let audioCtx = null;
+        let panner = null;
+        let currentSource = null;
+        let recordStartAt = null;
+
+        window.addEventListener('message', (event) => {
+            if (event.data.action === 'start_record') {
+                startRecording();
+            } else if (event.data.action === 'stop_record') {
+                stopRecording();
+            } else if (event.data.action === 'play_audio') {
+                playAudio(event.data.audioData);
+            } else if (event.data.action === 'update_spatial') {
+                updateSpatial(event.data.npc, event.data.cam, event.data.camRot);
+            }
+        });
+
+        async function startRecording() {
+            try {
+                audioChunks = [];
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm;codecs=opus', audioBitsPerSecond: 24000 });
+                mediaRecorder.addEventListener("dataavailable", event => audioChunks.push(event.data));
+                mediaRecorder.start();
+                recordStartAt = performance.now();
+            } catch (err) {
+                console.error("Microphone error:", err);
+                fetch(`https://${GetParentResourceName()}/error_mic`, { method: 'POST' });
+            }
+        }
+
+        function stopRecording() {
+            if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+                mediaRecorder.addEventListener("stop", () => {
+                    const audioBlob = new Blob(audioChunks, { type: 'audio/webm;codecs=opus' });
+                    const durationMs = Math.max(1, performance.now() - (recordStartAt || performance.now()));
+                    recordStartAt = null;
+                    uploadAudio(audioBlob, durationMs);
+                });
+                mediaRecorder.stop();
+            }
+        }
+
+        async function uploadAudio(blob, durationMs) {
+            const reader = new FileReader();
+            reader.readAsDataURL(blob); 
+            reader.onloadend = function() {
+                const base64String = reader.result.split(',')[1];
+                fetch(`https://${GetParentResourceName()}/process_audio`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+                    body: JSON.stringify({ audio: base64String, durationMs: durationMs })
+                });
+            }
+        }
+
+        async function playAudio(base64) {
+            try {
+                if (!audioCtx) {
+                    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                }
+                
+                // Try to wake the AudioContext if suspended (autoplay policy)
+                if (audioCtx.state === 'suspended') {
+                    await audioCtx.resume();
+                }
+
+                // Clear previous
+                if (currentSource) {
+                    try { currentSource.stop(); } catch(e){}
+                    currentSource = null;
+                }
+
+                // Decode
+                const binaryString = window.atob(base64);
+                const len = binaryString.length;
+                const bytes = new Uint8Array(len);
+                for (let i = 0; i < len; i++) {
+                    bytes[i] = binaryString.charCodeAt(i);
+                }
+                
+                const audioBuffer = await audioCtx.decodeAudioData(bytes.buffer);
+
+                // Spatial setup
+                const source = audioCtx.createBufferSource();
+                source.buffer = audioBuffer;
+                
+                panner = audioCtx.createPanner();
+                panner.panningModel = 'HRTF';
+                panner.distanceModel = 'inverse';
+                panner.refDistance = 3.0;
+                panner.maxDistance = 25.0;
+                panner.rolloffFactor = 1.0;
+                panner.coneInnerAngle = 360;
+                
+                // Connect: Source -> Panner -> Destination
+                source.connect(panner);
+                panner.connect(audioCtx.destination);
+                
+                currentSource = source;
+
+                source.onended = () => {
+                     fetch(`https://${GetParentResourceName()}/audio_ended`, { method: 'POST' });
+                     currentSource = null;
+                };
+
+                source.start(0);
+                
+                // Notify that it started
+                fetch(`https://${GetParentResourceName()}/audio_start`, { method: 'POST' });
+
+            } catch (e) {
+                console.error("Spatial playback error:", e);
+                fetch(`https://${GetParentResourceName()}/audio_ended`, { method: 'POST' }); // Fallback cleanup
+            }
+        }
+
+        function updateSpatial(npc, cam, camRot) {
+            if (!audioCtx || !panner) return;
+
+            // Ensure the context is running
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+
+            // Update Listener (Player camera)
+            const listener = audioCtx.listener;
+            
+            // Position
+            if (listener.positionX) { // Modern browsers
+                listener.positionX.value = cam.x;
+                listener.positionY.value = cam.y;
+                listener.positionZ.value = cam.z;
+            } else {
+                listener.setPosition(cam.x, cam.y, cam.z);
+            }
+
+            // Orientation
+            const radX = camRot.x * (Math.PI / 180);
+            const radZ = camRot.z * (Math.PI / 180);
+
+            // Approximate forward vector
+            const fx = -Math.sin(radZ) * Math.cos(radX);
+            const fy = Math.cos(radZ) * Math.cos(radX);
+            const fz = Math.sin(radX);
+
+            if (listener.forwardX) {
+                listener.forwardX.value = fx;
+                listener.forwardY.value = fy;
+                listener.forwardZ.value = fz;
+                listener.upX.value = 0;
+                listener.upY.value = 0;
+                listener.upZ.value = 1;
+            } else {
+                listener.setOrientation(fx, fy, fz, 0, 0, 1);
+            }
+
+            // Update Panner (NPC)
+            if (panner.positionX) {
+                panner.positionX.value = npc.x;
+                panner.positionY.value = npc.y;
+                panner.positionZ.value = npc.z;
+            } else {
+                panner.setPosition(npc.x, npc.y, npc.z);
+            }
+        }
+    </script>
+</body>
+</html>
